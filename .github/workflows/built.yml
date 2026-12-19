@@ -82,7 +82,7 @@ jobs:
         run: bash ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon "-PareaReleaseCode=$VERSION_CODE"
       - uses: actions/upload-artifact@v4
         with:
-          name: area-unsigned
+          name: NO-INSTALAR-intermedio-sin-firma
           path: area-project/app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
           retention-days: 1
@@ -100,7 +100,7 @@ jobs:
           java-version: '17'
       - uses: actions/download-artifact@v4
         with:
-          name: area-unsigned
+          name: NO-INSTALAR-intermedio-sin-firma
       - name: Firmar y preparar la actualización
         env:
           SIGNING_SECRET: ${{ secrets.ANDROID_SIGNING }}
@@ -214,3 +214,20 @@ jobs:
           gh release create "area-android-v$version" Area-Deportiva.apk area-deportiva-update.json \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Área Deportiva $name" --notes "Actualización de Área Deportiva para Android y Android TV." --latest
+
+      - name: Guardar APK firmado para instalar
+        uses: actions/upload-artifact@v4
+        with:
+          name: Area-Deportiva-APK-FIRMADO
+          path: Area-Deportiva.apk
+          if-no-files-found: error
+          retention-days: 30
+      - name: Mostrar enlace de descarga
+        run: |
+          {
+            echo "## APK firmado listo para instalar"
+            echo ""
+            echo "[Descargar Area-Deportiva.apk](https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/Area-Deportiva.apk)"
+            echo ""
+            echo "El archivo intermedio sin firma no es instalable."
+          } >> "$GITHUB_STEP_SUMMARY"
