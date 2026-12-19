@@ -1,1 +1,216 @@
+name: Publicar Área Deportiva
 
+on:
+  push:
+    branches: [main]
+    paths: [Area-Deportiva.zip]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: area-deportiva-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Asignar número de versión
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          prior="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            sed -n 's/^area-android-v\([1-9][0-9]\{0,9\}\)$/\1/p' | sort -nr | sed -n '1p')"
+          next=$(( ${prior:-8} + 1 ))
+          if (( next < 9 )); then next=9; fi
+          if (( next > 2100000000 )); then
+            echo "::error::El código de versión superó el límite de Android."
+            exit 1
+          fi
+          printf 'code=%s\n' "$next" >> "$GITHUB_OUTPUT"
+      - name: Extraer proyecto
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          import stat
+          from zipfile import ZipFile
+
+          destination = Path("area-build")
+          destination.mkdir()
+          with ZipFile("Area-Deportiva.zip") as archive:
+              entries = archive.infolist()
+              assert len(entries) <= 25000
+              assert sum(item.file_size for item in entries) <= 256 * 1024 * 1024
+              targets = set()
+              for item in entries:
+                  name = PurePosixPath(item.filename)
+                  if (name.is_absolute() or not name.parts or ".." in name.parts
+                          or "\\" in item.filename or stat.S_ISLNK(item.external_attr >> 16)
+                          or name in targets):
+                      raise SystemExit(f"Entrada ZIP no admitida: {item.filename!r}")
+                  targets.add(name)
+              archive.extractall(destination)
+          candidates = [p.parent for p in destination.glob("*/gradlew")]
+          if (destination / "gradlew").is_file():
+              candidates.append(destination)
+          if len(candidates) != 1 or not (candidates[0] / "app" / "build.gradle").is_file():
+              raise SystemExit("El ZIP debe contener un único proyecto Gradle de Área Deportiva.")
+          root = candidates[0]
+          if root != destination:
+              root.rename("area-project")
+          else:
+              destination.rename("area-project")
+          PY
+      - name: Compilar APK sin firma y ejecutar pruebas
+        working-directory: area-project
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+        run: bash ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon "-PareaReleaseCode=$VERSION_CODE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: area-unsigned
+          path: area-project/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          name: area-unsigned
+      - name: Firmar y preparar la actualización
+        env:
+          SIGNING_SECRET: ${{ secrets.ANDROID_SIGNING }}
+          VERSION_CODE: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SIGNING_SECRET" ]]; then
+            echo "::error::Crea el secreto ANDROID_SIGNING con el contenido del JSON de firma."
+            exit 1
+          fi
+          umask 077
+          key_directory="$(mktemp -d "$RUNNER_TEMP/area-key.XXXXXX")"
+          trap 'find "$key_directory" -type f -delete; rmdir "$key_directory"' EXIT
+          python3 - "$key_directory" <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          message = "ANDROID_SIGNING no contiene un JSON de firma válido."
+          try:
+              data = json.loads(os.environ["SIGNING_SECRET"])
+              alias = data["keyAlias"]
+              store = data["storePassword"]
+              signing = data["keyPassword"]
+              assert isinstance(alias, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", alias)
+              for password in (store, signing):
+                  assert isinstance(password, str) and password and not any(ord(char) < 32 for char in password)
+              key = base64.b64decode(data["keystoreBase64"], validate=True)
+              assert key
+          except (AssertionError, KeyError, TypeError, ValueError):
+              raise SystemExit(message) from None
+
+          # GitHub masks the complete JSON secret; mask its passwords separately too.
+          for password in {store, signing}:
+              if password.strip():
+                  print("::add-mask::" + password.replace("%", "%25"))
+          directory = Path(sys.argv[1])
+          (directory / "keystore").write_bytes(key)
+          (directory / "alias").write_text(alias, encoding="utf-8")
+          (directory / "store-pass").write_text(store, encoding="utf-8")
+          (directory / "key-pass").write_text(signing, encoding="utf-8")
+          PY
+          unset SIGNING_SECRET
+          key="$key_directory/keystore"
+          SIGNING_ALIAS="$(cat "$key_directory/alias")"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -x "$tools/apksigner" ]]; then
+            sdkmanager "build-tools;35.0.0" >/dev/null
+          fi
+          "$tools/zipalign" -P 16 -f 4 app-release-unsigned.apk aligned.apk
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias "$SIGNING_ALIAS" \
+            --ks-pass "file:$key_directory/store-pass" --key-pass "file:$key_directory/key-pass" \
+            --out Area-Deportiva.apk aligned.apk
+          "$tools/apksigner" verify --print-certs Area-Deportiva.apk > apk-signature.txt
+          "$tools/aapt" dump badging Area-Deportiva.apk > apk-info.txt
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          info = Path("apk-info.txt").read_text().splitlines()[0]
+          match = re.match(r"package: name='com\.areadeportiva\.app' versionCode='([0-9]+)' versionName='([0-9A-Za-z][0-9A-Za-z._+-]{0,39})'", info)
+          if not match:
+              raise SystemExit("El APK no corresponde a Área Deportiva o tiene una versión inválida.")
+          version, name = match.groups()
+          if version != os.environ["VERSION_CODE"]:
+              raise SystemExit("El APK no usa el número automático. Sube el ZIP actualizado del proyecto.")
+          apk = Path("Area-Deportiva.apk")
+          size = apk.stat().st_size
+          if not (1 <= int(version) <= 2100000000 and 1 <= size <= 128 * 1024 * 1024):
+              raise SystemExit("Versión o tamaño de APK fuera del rango admitido.")
+          signature = Path("apk-signature.txt").read_text()
+          signer = re.search(r"^Signer #1 certificate SHA-256 digest: ([0-9a-f]{64})$", signature, re.M)
+          if not signer or "Signer #2 " in signature:
+              raise SystemExit("Se requiere un único certificado de firma.")
+          with apk.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          Path("area-deportiva-update.json").write_text(json.dumps({
+              "schema": 1, "versionCode": int(version), "versionName": name,
+              "size": size, "sha256": digest, "signingCertSha256": signer[1]
+          }) + "\n")
+          PY
+      - name: Publicar en GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(jq -r .versionCode area-deportiva-update.json)"
+          name="$(jq -r .versionName area-deportiva-update.json)"
+          prior="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            sed -n 's/^area-android-v\([0-9]\+\)$/\1/p' | sort -nr | sed -n '1p')"
+          if [[ -n "$prior" ]]; then
+            if (( version <= prior )); then
+              echo "::error::La versión ya fue publicada. Ejecuta de nuevo el flujo para obtener un número nuevo."
+              exit 1
+            fi
+            gh release download "area-android-v$prior" --repo "$GITHUB_REPOSITORY" \
+              --pattern area-deportiva-update.json --output previous.json
+            jq -e --arg current "$(jq -r .signingCertSha256 area-deportiva-update.json)" \
+              '.signingCertSha256 == $current' previous.json >/dev/null || {
+              echo "::error::La clave debe ser la misma que se usó en la primera publicación."
+              exit 1
+            }
+          fi
+          gh release create "area-android-v$version" Area-Deportiva.apk area-deportiva-update.json \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Área Deportiva $name" --notes "Actualización de Área Deportiva para Android y Android TV." --latest
